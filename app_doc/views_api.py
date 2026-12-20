@@ -51,7 +51,7 @@ class DocNodeMoveApi(APIView):
         doc = Doc.objects.filter(id=doc_id).first()
         if doc is None:
             return Response({'code': 1, 'data': _('文档不存在')})
-        pro_id = request.data.get('pro_id') or doc.top_doc
+        pro_id = doc.top_doc
 
         # 上级文档校验，避免跨文集或移动到自身下级形成循环引用
         if parent_id and str(parent_id) != '0':
@@ -109,7 +109,7 @@ class DocStructureUpdateApi(APIView):
         doc = Doc.objects.filter(id=doc_id).first()
         if doc is None:
             return Response({'code': 1, 'data': _('文档不存在')})
-        pro_id = request.data.get('pro_id') or doc.top_doc
+        pro_id = doc.top_doc
 
         # 排序值处理
         try:

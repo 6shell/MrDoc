@@ -479,10 +479,14 @@ class DocView(APIView):
                     r_viewcode = request.data.get(viewcode_name,0)  # 获取访问码
                     if viewcode != r_viewcode:  # cookie中的访问码不等于文集访问码，跳转到访问码认证界面
                         return Response({'code':3})
+            # 登录可见文集，未登录用户不能访问
+            elif project.role == 4 and not request.user.is_authenticated:
+                return Response({'code': 2})
 
             # 获取文档内容
             try:
-                doc = Doc.objects.get(id=int(doc_id), status=1)
+                # 文档必须属于请求中校验过的文集
+                doc = Doc.objects.get(id=int(doc_id), status=1, top_doc=project.id)
                 if doc_format == 'json':
                     serializer = DocSerializer(doc)
                     resp = {'code':0,'data':serializer.data}
@@ -526,6 +530,11 @@ class DocView(APIView):
                 check_project = Project.objects.filter(id=project,create_user=request.user)
                 colla_project = ProjectCollaborator.objects.filter(project=project,user=request.user)
                 if check_project.count() > 0 or colla_project.count() > 0:
+                    # 校验上级文档必须属于当前文集
+                    if parent_doc not in ['', '0', 0, None]:
+                        if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                                id=int(parent_doc), top_doc=int(project)).exists():
+                            return Response({'code': 2, 'data': _('上级文档不存在')})
                     # 创建文档
                     doc = Doc.objects.create(
                         name=doc_name,
@@ -562,9 +571,17 @@ class DocView(APIView):
 
             if doc_id != '' and project != '' and doc_name != '' and project != '-1':
                 doc = Doc.objects.get(id=doc_id)
-                pro_colla = ProjectCollaborator.objects.filter(project=project, user=request.user)
-                # 验证用户有权限修改文档 - 文档的创建者或文集的高级协作者
-                if (request.user == doc.create_user) or (pro_colla[0].role == 1):
+                # 使用文档真实所属文集校验权限，避免通过可控的 project 参数绕过
+                doc_project = Project.objects.get(id=doc.top_doc)
+                pro_colla = ProjectCollaborator.objects.filter(project=doc_project, user=request.user, role=1)
+                # 验证用户有权限修改文档 - 文档的创建者、文集创建者或文集的高级协作者
+                if (request.user == doc.create_user) or (request.user == doc_project.create_user) or \
+                        pro_colla.exists() or request.user.is_superuser:
+                    # 校验上级文档必须属于当前文档所在文集
+                    if parent_doc not in ['', '0', 0, None]:
+                        if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                                id=int(parent_doc), top_doc=doc.top_doc).exists():
+                            return Response({'code': 2, 'data': _('上级文档不存在')})
                     # 将现有文档内容写入到文档历史中
                     DocHistory.objects.create(
                         doc = doc,

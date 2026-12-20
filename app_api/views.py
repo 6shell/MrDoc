@@ -622,6 +622,11 @@ def create_doc(request):
         is_project = Project.objects.filter(create_user=token.user,id=project_id,id__in=scoped_projects(token))
         # 新建文档
         if is_project.exists():
+            # 校验上级文档必须属于当前文集
+            if parent_doc not in ['', '0', 0, None]:
+                if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                        id=int(parent_doc), top_doc=int(project_id)).exists():
+                    return JsonResponse({'status': False, 'data': _('上级文档不存在')})
             if int(editor_mode) == 1 or int(editor_mode) == 2:
                 doc = Doc.objects.create(
                     name=doc_title,  # 文档内容
@@ -685,8 +690,13 @@ def modify_doc(request):
         if not is_edit_authorized(token, doc) or not token.allows_project(doc.top_doc):
             return JsonResponse({'status': False, 'data': _('非法请求')})
 
+        # 校验上级文档必须属于当前文档所在文集
+        if parent_doc not in ['', '0', 0, None]:
+            if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                    id=int(parent_doc), top_doc=doc.top_doc).exists():
+                return JsonResponse({'status': False, 'data': _('上级文档不存在')})
         # 校验上级文档设置，避免把文档挂到自己的下级文档中形成循环引用
-        if parent_doc not in ['', '0'] and not check_doc_parent_valid(doc_id, parent_doc):
+        if parent_doc not in ['', '0', 0, None] and not check_doc_parent_valid(doc_id, parent_doc):
             return JsonResponse({'status': False, 'data': _('不能将文档的上级文档设置为其下级文档')})
 
         # 将现有文档内容写入到文档历史中
@@ -844,6 +854,7 @@ def ai_chat_stream(request):
         # 注入用户身份并标记Token已验证，内部ChatSessionAuthentication据此跳过CSRF校验（避免403）
         request.user = token.user
         request._token_api_authenticated = True
+        request._token_project_ids = token.project_ids
         from app_ai.view.chat import ai_chat_stream as origin_ai_chat_stream
         return origin_ai_chat_stream(request)
     except TokenError as e:

@@ -25,7 +25,7 @@ from loguru import logger
 from app_api.serializers_app import *
 from app_doc.report_utils import *
 from app_doc.utils import check_user_project_writer_role, EDITOR_MODE_ICON_MAP, check_user_project_view_role, \
-    build_doc_tree, get_doc_children_ids, check_doc_parent_valid, \
+    build_doc_tree, get_doc_children_ids, check_doc_parent_valid, check_user_doc_edit, \
     parse_doc_sort_tree, check_user_can_sort_docs, get_project_allowed_usernames, \
     project_username_regex, normalize_allowed_usernames
 from app_admin.models import UserOptions,SysSetting
@@ -390,7 +390,11 @@ def project_index(request,pro_id):
         #     status=1
         # ).values('id','name','top_doc').order_by('sort')
         if kw != '':
-            search_result = Doc.objects.filter(Q(pre_content__icontains=kw) | Q(name__icontains=kw),top_doc=int(pro_id))
+            search_result = Doc.objects.filter(
+                Q(pre_content__icontains=kw) | Q(name__icontains=kw),
+                top_doc=int(pro_id),
+                status=1,
+            )
             remove_markdown_tag(search_result)
             return render(request,'app_doc/project_doc_search.html',locals())
         return render(request, 'app_doc/project.html', locals())
@@ -1056,6 +1060,11 @@ def create_doc(request):
                 check_project = Project.objects.filter(id=project,create_user=request.user)
                 colla_project = ProjectCollaborator.objects.filter(project=project,user=request.user)
                 if check_project.count() > 0 or colla_project.count() > 0:
+                    # 校验上级文档必须属于当前文集
+                    if parent_doc not in ['', '0']:
+                        if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                                id=int(parent_doc), top_doc=int(project)).exists():
+                            return JsonResponse({'status': False, 'data': _('上级文档不存在')})
                     # 判断文集下是否存在同名文档
                     # if Doc.objects.filter(name=doc_name,top_doc=int(project)).exists():
                     #     return JsonResponse({'status':False,'data':_('文集内不允许同名文档')})
@@ -1180,6 +1189,11 @@ def modify_doc(request,doc_id):
                     is_pro_colla = False
                 # 验证用户有权限修改文档 - 文档的创建者或文集的高级协作者
                 if (request.user == doc.create_user) or (is_pro_colla is True) or (request.user == project.create_user):
+                    # 校验上级文档必须属于当前文集
+                    if parent_doc not in ['', '0']:
+                        if not str(parent_doc).isdigit() or not Doc.objects.filter(
+                                id=int(parent_doc), top_doc=int(project_id)).exists():
+                            return JsonResponse({'status': False, 'data': _('上级文档不存在')})
                     # 校验上级文档设置，避免把文档挂到自己的下级文档中形成循环引用
                     if parent_doc not in ['', '0'] and not check_doc_parent_valid(doc_id, parent_doc):
                         return JsonResponse({'status': False, 'data': _('不能将文档的上级文档设置为其下级文档')})
@@ -1441,10 +1455,11 @@ def move_doc(request):
         source_project = Project.objects.get(id=doc.top_doc) # 查询源文档所属的文集
         # 查询源文档所属文集的协作者
         source_colla = ProjectCollaborator.objects.filter(project=source_project, user=request.user,role=1)
+        is_source_manager = (request.user.is_superuser or
+                             source_project.create_user == request.user or
+                             source_colla.exists())
         # 如果请求者既不是文档的创建者，又不是文档所属文集的创建者，也不是文档所属文集的高级协作成员
-        if  (doc.create_user != request.user) and \
-                (source_project.create_user != request.user) and \
-                (source_colla.count() == 0):
+        if (doc.create_user != request.user) and not is_source_manager:
             return JsonResponse({'status':False,'data':_("无权操作文档")})
     except ObjectDoesNotExist:
         return JsonResponse({'status':False,'data':_('文档不存在')})
@@ -1477,10 +1492,15 @@ def move_doc(request):
     # 移动文档，下级文档更改到根目录
     elif move_type == '1':
         try:
-            # 修改文档的所属文集和上级文档实现移动文档
-            Doc.objects.filter(id=int(doc_id)).update(parent_doc=int(parent_id),top_doc=int(pro_id))
-            # 修改其子文档为顶级文档
-            Doc.objects.filter(parent_doc=doc_id).update(parent_doc=0)
+            # 非文集管理者移动文档时，不能操作他人创建的下级文档
+            if not is_source_manager and Doc.objects.filter(parent_doc=doc_id).exclude(
+                    create_user=request.user).exists():
+                return JsonResponse({'status': False, 'data': _('下级文档包含无权操作的文档')})
+            with transaction.atomic():
+                # 修改文档的所属文集和上级文档实现移动文档
+                Doc.objects.filter(id=int(doc_id)).update(parent_doc=int(parent_id),top_doc=int(pro_id))
+                # 修改其子文档为顶级文档
+                Doc.objects.filter(parent_doc=doc_id).update(parent_doc=0)
             return JsonResponse({'status':True,'data':{'pro_id':pro_id,'doc_id':doc_id}})
         except:
             logger.exception(_("移动文档异常"))
@@ -1488,12 +1508,17 @@ def move_doc(request):
     # 包含下级文档一起移动
     elif move_type == '2':
         try:
-            # 修改文档的所属文集和上级文档实现移动文档
-            Doc.objects.filter(id=int(doc_id)).update(parent_doc=int(parent_id), top_doc=int(pro_id))
             # 递归获取其全部下级文档，统一修改所属文集
             children_ids = get_doc_children_ids(doc_id)
-            if children_ids:
-                Doc.objects.filter(id__in=children_ids).update(top_doc=int(pro_id))
+            # 非文集管理者不能把他人创建的下级文档一起移动
+            if children_ids and not is_source_manager and Doc.objects.filter(
+                    id__in=children_ids).exclude(create_user=request.user).exists():
+                return JsonResponse({'status': False, 'data': _('下级文档包含无权操作的文档')})
+            with transaction.atomic():
+                # 修改文档的所属文集和上级文档实现移动文档
+                Doc.objects.filter(id=int(doc_id)).update(parent_doc=int(parent_id), top_doc=int(pro_id))
+                if children_ids:
+                    Doc.objects.filter(id__in=children_ids).update(top_doc=int(pro_id))
             return JsonResponse({'status': True, 'data':{'pro_id':pro_id,'doc_id':doc_id}})
         except:
             logger.exception(_("移动包含下级的文档异常"))
@@ -1609,6 +1634,9 @@ def doc_recycle(request):
                     return JsonResponse({'status': False, 'data': _('文档不存在')})
                 # 如果请求用户为文档创建者、高级权限的协作者、文集的创建者，可以操作
                 if (request.user == doc.create_user) or (colla_user_role == 1) or (request.user == project.create_user):
+                    # 仅允许操作回收站中的文档
+                    if doc.status != 3:
+                        return JsonResponse({'status': False, 'data': _('文档不在回收站')})
                     # 还原文档
                     if types == 'restore':
                         # 修改状态为草稿
@@ -1692,7 +1720,7 @@ def share_doc(request):
         share_token = request.GET.get('token')
         # 判断是否存在分享
         try:
-            share_doc = DocShare.objects.get(token=share_token,is_enable=True)
+            share_doc = DocShare.objects.get(token=share_token, is_enable=True, doc__status__in=[0, 1])
             doc = share_doc.doc
             if doc.editor_mode == 3:
                 doc.content = sanitize_html(doc.content)
@@ -1717,7 +1745,8 @@ def share_doc(request):
         try:
             # 获取请求参数
             doc = Doc.objects.get(id=doc_id)
-            has_role = check_user_project_writer_role(request.user.id, doc.top_doc)
+            # 仅文档创建者、文集创建者、高级协作者或超级管理员可以管理分享
+            has_role = request.user.is_superuser or check_user_doc_edit(request.user.id, doc.id)
             if has_role is False:
                 return JsonResponse({'status': False, 'data': _('无操作权限')})
             share_type = request.POST.get('share_type',0)
@@ -2012,17 +2041,33 @@ def get_doctemp(request):
         return JsonResponse({'status':False,'data':_('请求出错')})
 
 
+def check_project_view_access(request, project):
+    """判断当前请求是否可以查看指定文集（支持公开、私有、访问码和登录可见四种类型）"""
+    if project.role == 4 and not request.user.is_authenticated:
+        return False
+    if project.role == 3:
+        if request.user.is_authenticated and check_user_project_writer_role(request.user.id, project.id):
+            return True
+        viewcode = request.COOKIES.get('viewcode-{}'.format(project.id), 0)
+        return str(viewcode) == str(project.role_value)
+    return check_user_project_view_role(request.user.id, project.id)
+
+
 # 获取指定文集的所有文档
 @require_http_methods(["POST"])
 @logger.catch()
 def get_pro_doc(request):
     pro_id = request.POST.get('pro_id','')
     if pro_id != '':
-        if not check_user_project_view_role(request.user.id,pro_id):
+        try:
+            project = Project.objects.filter(id=int(pro_id)).first()
+        except (TypeError, ValueError):
+            project = None
+        if project is None or not check_project_view_access(request, project):
             return JsonResponse({'status':False,'data':_('您没有权限查看该文集的文档树数据')})
         # 获取文集所有文档的id、name和parent_doc3个字段
         doc_list = list(
-            Doc.objects.filter(top_doc=int(pro_id),status=1).values_list('id','name','parent_doc').order_by('parent_doc')
+            Doc.objects.filter(top_doc=project.id,status=1).values_list('id','name','parent_doc').order_by('parent_doc')
         )
         # 构建文档ID到文档信息的映射，便于逐级回溯上级文档名称
         doc_map = {doc[0]: doc for doc in doc_list}
@@ -2105,24 +2150,18 @@ def get_pro_doc_tree(request):
     pro_id = request.POST.get('pro_id', None)
     is_page = request.POST.get('is_page', False)
     if pro_id:
-        # 使用浏览权限校验，允许游客查看公开文集的文档树
-        if not check_user_project_view_role(request.user.id,pro_id):
-            return JsonResponse({'status':False,'data':_('您没有权限查看该文集的文档树数据')})
-        # 访问码可见的文集中，非创建者、非协作者需校验访问码
-        project = Project.objects.filter(id=pro_id).first()
+        try:
+            project = Project.objects.filter(id=int(pro_id)).first()
+        except (TypeError, ValueError):
+            project = None
         if project is None:
             return JsonResponse({'status':False,'data':_('文集不存在')})
-        # 登录可见的文集，游客不可获取文档树
-        if project.role == 4 and not request.user.is_authenticated:
+        # 统一校验文集浏览权限（公开、私有、访问码、登录可见）
+        if not check_project_view_access(request, project):
             return JsonResponse({'status':False,'data':_('您没有权限查看该文集的文档树数据')})
-        if project.role == 3:
-            is_writer = request.user.is_authenticated and check_user_project_writer_role(request.user.id,pro_id)
-            viewcode = request.COOKIES.get('viewcode-{}'.format(project.id), 0)
-            if not is_writer and viewcode != project.role_value:
-                return JsonResponse({'status':False,'data':_('您没有权限查看该文集的文档树数据')})
         # 一次查询文集下的全部已发布文档，再在内存中构建不限层级的文档树
         doc_nodes = list(
-            Doc.objects.filter(top_doc=pro_id, status=1).values(
+            Doc.objects.filter(top_doc=project.id, status=1).values(
                 'id', 'name', 'parent_doc', 'top_doc', 'sort', 'open_children',
                 'editor_mode', 'modify_time'
             ).order_by('sort')
@@ -2834,6 +2873,7 @@ def search(request):
 
                 data_list = Doc.objects.filter(
                     Q(top_doc__in=view_list),  # 包含用户可浏览到的文集
+                    Q(status=1),  # 仅搜索已发布文档
                     Q(create_time__gte=start_date, create_time__lte=end_date),  # 筛选创建时间
                     Q(name__icontains=kw) | Q(content__icontains=kw) | Q(pre_content__icontains=kw)  # 筛选文档标题和内容中包含搜索词
                 ).order_by('-create_time')
@@ -2841,6 +2881,7 @@ def search(request):
                 view_list = [i.id for i in Project.objects.filter(role=0)]
                 data_list = Doc.objects.filter(
                     Q(top_doc__in=view_list),
+                    Q(status=1),  # 仅搜索已发布文档
                     Q(create_time__gte=start_date, create_time__lte=end_date),  # 筛选创建时间
                     Q(name__icontains=kw) | Q(content__icontains=kw) | Q(pre_content__icontains=kw)  # 筛选文档标题和内容中包含搜索词
                 ).order_by('-create_time')
@@ -2884,6 +2925,7 @@ def search(request):
                 data_list = Doc.objects.filter(
                     Q(top_doc__in=view_list),  # 包含用户可浏览到的文集
                     Q(id__in=tag_doc_list), # 包含符合条件标签的文档ID列表
+                    Q(status=1),  # 仅搜索已发布文档
                     Q(create_time__gte=start_date, create_time__lte=end_date),  # 筛选创建时间
                 ).order_by('-create_time')
             # 游客
@@ -2898,6 +2940,7 @@ def search(request):
                 data_list = Doc.objects.filter(
                     Q(top_doc__in=view_list),  # 包含用户可浏览到的文集
                     Q(id__in=tag_doc_list),  # 包含符合条件标签的文档ID列表
+                    Q(status=1),  # 仅搜索已发布文档
                     Q(create_time__gte=start_date, create_time__lte=end_date),  # 筛选创建时间
                 ).order_by('-create_time')
 
@@ -3185,6 +3228,9 @@ def tag_doc(request,tag_id,doc_id):
                         viewcode_name] if viewcode_name in request.COOKIES.keys() else 0  # 从cookie中获取访问码
                     if viewcode != r_viewcode:  # cookie中的访问码不等于文集访问码，跳转到访问码认证界面
                         return redirect('/check_viewcode/?to={}'.format(request.path))
+            # 登录可见文集，未登录用户不能访问
+            elif project.role == 4 and not request.user.is_authenticated:
+                return render(request, '404.html')
 
             # 获取文档内容
             try:

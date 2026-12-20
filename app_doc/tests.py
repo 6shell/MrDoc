@@ -1,11 +1,16 @@
 import json
+import os
+import shutil
+import tempfile
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from app_doc.models import Project, Doc, ProjectCollaborator
+from app_api.token_auth import generate_token
+from app_doc.models import Project, Doc, ProjectCollaborator, DocShare, Tag, DocTag, Image, ImageGroup
 from app_doc.utils import normalize_allowed_usernames, get_project_allowed_usernames, check_user_project_view_role
 
 
@@ -223,3 +228,402 @@ class ProjectSpecifiedUsernameAuthTest(TestCase):
         self.client.force_login(self.allowed)
         resp = self.client.get('/', HTTP_USER_AGENT='test')
         self.assertContains(resp, 'specified-pro')
+
+
+class ShareDocAuthTest(TestCase):
+    """文档分享接口权限及状态过滤回归测试"""
+
+    def setUp(self):
+        self.victim = User.objects.create_user('victim', password='pwd')
+        self.colla = User.objects.create_user('colla', password='pwd')
+        self.project = Project.objects.create(
+            name='private-pro', intro='', create_user=self.victim, role=1,
+        )
+        self.doc = Doc.objects.create(
+            name='secret-doc', top_doc=self.project.id, create_user=self.victim,
+            status=1, content='secret-content', pre_content='secret-content',
+        )
+        ProjectCollaborator.objects.create(project=self.project, user=self.colla, role=0)
+
+    def test_low_role_collaborator_cannot_share_foreign_doc(self):
+        """低权限协作者不能分享同文集内他人创建的文档"""
+        self.client.force_login(self.colla)
+        resp = self.client.post('/share_doc/', {'id': self.doc.id, 'share_type': 0})
+        self.assertFalse(resp.json().get('status'))
+        self.assertFalse(DocShare.objects.filter(doc=self.doc).exists())
+
+    def test_creator_can_share_and_deleted_doc_is_hidden(self):
+        """文档创建者可以分享；文档进入回收站后分享链接不可再读取"""
+        self.client.force_login(self.victim)
+        resp = self.client.post('/share_doc/', {'id': self.doc.id, 'share_type': 0})
+        self.assertTrue(resp.json().get('status'))
+        share_token = resp.json()['data']['doc']
+        self.client.logout()
+
+        resp = self.client.get('/share_doc/', {'token': share_token})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'secret-content')
+
+        Doc.objects.filter(id=self.doc.id).update(status=3)
+        resp = self.client.get('/share_doc/', {'token': share_token})
+        self.assertTemplateUsed(resp, '404.html')
+        self.assertNotContains(resp, 'secret-content')
+
+
+class TagDocRole4AuthTest(TestCase):
+    """登录可见文集的标签文档页访问控制回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.reader = User.objects.create_user('reader', password='pwd')
+        self.project = Project.objects.create(
+            name='login-only-pro', intro='', create_user=self.owner, role=4,
+        )
+        self.doc = Doc.objects.create(
+            name='login-doc', top_doc=self.project.id, create_user=self.owner,
+            status=1, content='login-only-secret', pre_content='login-only-secret',
+        )
+        self.tag = Tag.objects.create(name='tag', create_user=self.owner)
+        DocTag.objects.create(tag=self.tag, doc=self.doc)
+
+    def test_anonymous_cannot_read_tag_doc(self):
+        """匿名用户通过标签文档页不能读取登录可见文集文档"""
+        resp = self.client.get(f'/tag_doc/{self.tag.id}/{self.doc.id}/')
+        self.assertTemplateUsed(resp, '404.html')
+        self.assertNotContains(resp, 'login-only-secret')
+
+    def test_logged_in_user_can_read_tag_doc(self):
+        """登录用户可正常访问登录可见文集文档"""
+        self.client.force_login(self.reader)
+        resp = self.client.get(f'/tag_doc/{self.tag.id}/{self.doc.id}/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'login-only-secret')
+
+
+class SearchStatusFilterTest(TestCase):
+    """全局搜索与文集内搜索仅返回已发布文档的回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.project = Project.objects.create(
+            name='public-pro', intro='', create_user=self.owner, role=0,
+        )
+        self.published = Doc.objects.create(
+            name='SEARCHMARK_PUBLISHED', top_doc=self.project.id, create_user=self.owner,
+            status=1, content='SEARCHMARK body', pre_content='SEARCHMARK body',
+        )
+        self.draft = Doc.objects.create(
+            name='SEARCHMARK_DRAFT', top_doc=self.project.id, create_user=self.owner,
+            status=0, content='SEARCHMARK body', pre_content='SEARCHMARK body',
+        )
+        self.deleted = Doc.objects.create(
+            name='SEARCHMARK_DELETED', top_doc=self.project.id, create_user=self.owner,
+            status=3, content='SEARCHMARK body', pre_content='SEARCHMARK body',
+        )
+
+    def test_global_search_hides_draft_and_recycled_docs(self):
+        resp = self.client.get('/search/', {'type': 'doc', 'kw': 'SEARCHMARK'})
+        self.assertContains(resp, 'SEARCHMARK_PUBLISHED')
+        self.assertNotContains(resp, 'SEARCHMARK_DRAFT')
+        self.assertNotContains(resp, 'SEARCHMARK_DELETED')
+
+    def test_project_search_hides_draft_and_recycled_docs(self):
+        resp = self.client.get(
+            f'/project/{self.project.id}/', {'kw': 'SEARCHMARK'}, HTTP_USER_AGENT='test',
+        )
+        self.assertContains(resp, 'SEARCHMARK_PUBLISHED')
+        self.assertNotContains(resp, 'SEARCHMARK_DRAFT')
+        self.assertNotContains(resp, 'SEARCHMARK_DELETED')
+
+    def test_tag_search_hides_draft_and_recycled_docs(self):
+        tag = Tag.objects.create(name='TAGMARK', create_user=self.owner)
+        DocTag.objects.create(tag=tag, doc=self.published)
+        DocTag.objects.create(tag=tag, doc=self.draft)
+        resp = self.client.get('/search/', {'type': 'tag', 'kw': 'TAGMARK'})
+        self.assertContains(resp, 'SEARCHMARK_PUBLISHED')
+        self.assertNotContains(resp, 'SEARCHMARK_DRAFT')
+
+
+class GetProDocRole4Test(TestCase):
+    """获取文集文档接口对登录可见文集的访问控制回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.reader = User.objects.create_user('reader', password='pwd')
+        self.project = Project.objects.create(
+            name='login-only-pro', intro='', create_user=self.owner, role=4,
+        )
+        self.doc = Doc.objects.create(
+            name='login-doc', top_doc=self.project.id, create_user=self.owner,
+            status=1, content='login-only-secret', pre_content='login-only-secret',
+        )
+
+    def test_anonymous_cannot_get_project_docs(self):
+        resp = self.client.post('/get_pro_doc/', {'pro_id': self.project.id})
+        self.assertFalse(resp.json().get('status'))
+        self.assertNotContains(resp, 'login-doc')
+
+    def test_logged_in_user_can_get_project_docs(self):
+        self.client.force_login(self.reader)
+        resp = self.client.post('/get_pro_doc/', {'pro_id': self.project.id})
+        self.assertTrue(resp.json().get('status'))
+        self.assertIn('login-doc', json.dumps(resp.json(), ensure_ascii=False))
+
+
+class MoveDocCascadeAuthTest(TestCase):
+    """移动文档接口禁止级联移动或拆离他人子文档的回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.colla = User.objects.create_user('colla', password='pwd')
+        self.project = Project.objects.create(
+            name='source-pro', intro='', create_user=self.owner, role=0,
+        )
+        self.target = Project.objects.create(
+            name='target-pro', intro='', create_user=self.owner, role=0,
+        )
+        ProjectCollaborator.objects.create(project=self.project, user=self.colla, role=0)
+        ProjectCollaborator.objects.create(project=self.target, user=self.colla, role=0)
+        self.root = Doc.objects.create(
+            name='colla-root', top_doc=self.project.id, create_user=self.colla,
+            status=1, parent_doc=0,
+        )
+        self.child = Doc.objects.create(
+            name='owner-child', top_doc=self.project.id, create_user=self.owner,
+            status=1, parent_doc=self.root.id,
+        )
+
+    def test_collaborator_cannot_cascade_move_foreign_child(self):
+        """低权限协作者移动自己的根文档时不能带走他人创建的下级文档"""
+        self.client.force_login(self.colla)
+        resp = self.client.post('/move_doc/', {
+            'doc_id': self.root.id, 'pro_id': self.target.id,
+            'move_type': '2', 'parent_id': '0',
+        })
+        self.assertFalse(resp.json().get('status'))
+        self.root.refresh_from_db()
+        self.child.refresh_from_db()
+        self.assertEqual(self.root.top_doc, self.project.id)
+        self.assertEqual(self.child.top_doc, self.project.id)
+        self.assertEqual(self.child.parent_doc, self.root.id)
+
+    def test_collaborator_cannot_detach_foreign_children(self):
+        """低权限协作者移动根文档时不能拆离他人创建的下级文档"""
+        self.client.force_login(self.colla)
+        resp = self.client.post('/move_doc/', {
+            'doc_id': self.root.id, 'pro_id': self.target.id,
+            'move_type': '1', 'parent_id': '0',
+        })
+        self.assertFalse(resp.json().get('status'))
+        self.child.refresh_from_db()
+        self.assertEqual(self.child.parent_doc, self.root.id)
+
+    def test_project_owner_can_cascade_move(self):
+        """文集创建者仍可级联移动包含他人子文档的文档树"""
+        self.client.force_login(self.owner)
+        resp = self.client.post('/move_doc/', {
+            'doc_id': self.root.id, 'pro_id': self.target.id,
+            'move_type': '2', 'parent_id': '0',
+        })
+        self.assertTrue(resp.json().get('status'))
+        self.root.refresh_from_db()
+        self.child.refresh_from_db()
+        self.assertEqual(self.root.top_doc, self.target.id)
+        self.assertEqual(self.child.top_doc, self.target.id)
+
+
+class DocNodeApiProjectAuthTest(TestCase):
+    """文档节点移动/结构更新接口忽略请求 pro_id 的回归测试"""
+
+    def setUp(self):
+        self.attacker = User.objects.create_user('attacker', password='pwd')
+        self.victim = User.objects.create_user('victim', password='pwd')
+        self.pro_attacker = Project.objects.create(
+            name='attacker-pro', intro='', create_user=self.attacker,
+        )
+        self.pro_victim = Project.objects.create(
+            name='victim-pro', intro='', create_user=self.victim,
+        )
+        self.my_doc = Doc.objects.create(
+            name='my-doc', top_doc=self.pro_attacker.id, create_user=self.attacker,
+            status=1, sort=1,
+        )
+        self.victim_doc1 = Doc.objects.create(
+            name='victim-doc1', top_doc=self.pro_victim.id, create_user=self.victim,
+            status=1, sort=1,
+        )
+        self.victim_doc2 = Doc.objects.create(
+            name='victim-doc2', top_doc=self.pro_victim.id, create_user=self.victim,
+            status=1, sort=2,
+        )
+
+    def test_move_node_ignores_foreign_project_id(self):
+        """篡改 pro_id 不能打乱其它文集的文档排序"""
+        api = APIClient()
+        api.force_authenticate(self.attacker)
+        resp = api.post('/api/move_doc_node/', {
+            'id': self.my_doc.id, 'parent_id': 0, 'pro_id': self.pro_victim.id,
+        }, format='json')
+        self.assertEqual(resp.json().get('code'), 0)
+        self.victim_doc1.refresh_from_db()
+        self.victim_doc2.refresh_from_db()
+        self.assertEqual(self.victim_doc1.sort, 1)
+        self.assertEqual(self.victim_doc2.sort, 2)
+
+    def test_structure_update_rejects_foreign_parent(self):
+        """篡改 pro_id 不能把文档挂到其它文集的文档下"""
+        api = APIClient()
+        api.force_authenticate(self.attacker)
+        resp = api.post('/api/doc_structure_update/', {
+            'id': self.my_doc.id, 'parent_id': self.victim_doc1.id,
+            'sort': 5, 'pro_id': self.pro_victim.id,
+        }, format='json')
+        self.assertEqual(resp.json().get('code'), 4)
+        self.my_doc.refresh_from_db()
+        self.victim_doc1.refresh_from_db()
+        self.assertEqual(self.my_doc.parent_doc, 0)
+        self.assertEqual(self.victim_doc1.parent_doc, 0)
+
+
+class DocRecycleStatusTest(TestCase):
+    """回收站操作仅允许处理回收站中文档的回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.project = Project.objects.create(
+            name='pro', intro='', create_user=self.owner,
+        )
+        self.doc = Doc.objects.create(
+            name='published-doc', top_doc=self.project.id, create_user=self.owner, status=1,
+        )
+
+    def test_restore_rejects_non_recycled_doc(self):
+        self.client.force_login(self.owner)
+        resp = self.client.post('/doc_recycle/', {'doc_id': self.doc.id, 'type': 'restore'})
+        self.assertFalse(resp.json().get('status'))
+        self.doc.refresh_from_db()
+        self.assertEqual(self.doc.status, 1)
+
+    def test_delete_rejects_non_recycled_doc(self):
+        self.client.force_login(self.owner)
+        resp = self.client.post('/doc_recycle/', {'doc_id': self.doc.id, 'type': 'del'})
+        self.assertFalse(resp.json().get('status'))
+        self.assertTrue(Doc.objects.filter(id=self.doc.id).exists())
+
+
+class UploadSecurityTest(TestCase):
+    """图片上传路径穿越、分组越权及 SSRF 防护回归测试"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.media_root = os.path.join(self.temp_dir, 'media')
+        self.override = override_settings(MEDIA_ROOT=self.media_root)
+        self.override.enable()
+        self.uploader = User.objects.create_user('uploader', password='pwd')
+        self.victim = User.objects.create_user('victim', password='pwd')
+        self.victim_group = ImageGroup.objects.create(user=self.victim, group_name='victim-group')
+
+    def tearDown(self):
+        self.override.disable()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_upload_rejects_path_traversal_dirname(self):
+        self.client.force_login(self.uploader)
+        resp = self.client.post('/upload_doc_img/', {
+            'editormd-image-file': SimpleUploadedFile('test.png', b'pngdata', content_type='image/png'),
+            'dirname': '../../outside',
+            'group_id': 0,
+        })
+        self.assertEqual(resp.json().get('success'), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.temp_dir, 'outside')))
+
+    def test_upload_ignores_foreign_image_group(self):
+        self.client.force_login(self.uploader)
+        resp = self.client.post('/upload_doc_img/', {
+            'manage_upload': SimpleUploadedFile('test.png', b'pngdata', content_type='image/png'),
+            'dirname': 'image',
+            'group_id': self.victim_group.id,
+        })
+        self.assertEqual(resp.json().get('success'), 1)
+        image = Image.objects.filter(user=self.uploader).first()
+        self.assertIsNotNone(image)
+        self.assertIsNone(image.group)
+
+    def test_url_upload_rejects_internal_address(self):
+        self.client.force_login(self.uploader)
+        with patch('app_doc.util_upload_img.requests.get') as mocked_get:
+            resp = self.client.post('/upload_ice_img/', {
+                'iceEditor-img': 'http://127.0.0.1/evil.png',
+                'upload_type': '',
+                'dirname': 'image',
+            })
+            mocked_get.assert_not_called()
+        self.assertIn('无效', json.dumps(resp.json(), ensure_ascii=False))
+
+
+class ParentDocCrossProjectTest(TestCase):
+    """创建/修改文档时禁止将 parent_doc 指向其它文集文档的回归测试"""
+
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', password='pwd')
+        self.project = Project.objects.create(name='pro-a', intro='', create_user=self.owner)
+        self.other_project = Project.objects.create(name='pro-b', intro='', create_user=self.owner)
+        self.own_doc = Doc.objects.create(
+            name='own-doc', top_doc=self.project.id, create_user=self.owner,
+            status=1, content='own-content', pre_content='own-content',
+        )
+        self.foreign_doc = Doc.objects.create(
+            name='foreign-doc', top_doc=self.other_project.id, create_user=self.owner,
+            status=1, content='foreign-content', pre_content='foreign-content',
+        )
+        _, self.raw_token = generate_token(self.owner, scopes=['doc:write'])
+
+    def test_web_create_rejects_foreign_parent(self):
+        self.client.force_login(self.owner)
+        resp = self.client.post('/create_doc/', {
+            'project': self.project.id, 'doc_name': 'injected',
+            'parent_doc': self.foreign_doc.id, 'content': 'x', 'pre_content': 'x',
+            'sort': '10', 'editor_mode': 1, 'status': 1,
+        })
+        self.assertFalse(resp.json().get('status'))
+        self.assertFalse(Doc.objects.filter(name='injected').exists())
+
+    def test_web_modify_rejects_foreign_parent(self):
+        self.client.force_login(self.owner)
+        resp = self.client.post(f'/modify_doc/{self.own_doc.id}/', {
+            'doc_id': self.own_doc.id, 'project': self.project.id,
+            'parent_doc': self.foreign_doc.id, 'doc_name': 'changed',
+            'content': 'changed', 'pre_content': 'changed',
+            'sort': '10', 'editor_mode': 1, 'status': 1,
+        })
+        self.assertFalse(resp.json().get('status'))
+        self.own_doc.refresh_from_db()
+        self.assertEqual(self.own_doc.parent_doc, 0)
+
+    def test_api_create_rejects_foreign_parent(self):
+        resp = self.client.post(
+            '/api/create_doc/',
+            data=json.dumps({
+                'pid': self.project.id, 'title': 'injected',
+                'doc': 'x', 'parent_doc': self.foreign_doc.id, 'editor_mode': 1,
+            }),
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer ' + self.raw_token,
+        )
+        self.assertFalse(resp.json().get('status'))
+        self.assertFalse(Doc.objects.filter(name='injected').exists())
+
+    def test_api_modify_rejects_foreign_parent(self):
+        resp = self.client.post(
+            '/api/modify_doc/',
+            data=json.dumps({
+                'pid': self.project.id, 'did': self.own_doc.id,
+                'title': 'changed', 'doc': 'changed',
+                'parent_doc': self.foreign_doc.id,
+            }),
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer ' + self.raw_token,
+        )
+        self.assertFalse(resp.json().get('status'))
+        self.own_doc.refresh_from_db()
+        self.assertEqual(self.own_doc.parent_doc, 0)

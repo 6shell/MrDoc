@@ -4,7 +4,7 @@ from django.conf import settings
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required # 登录需求装饰器
 from django.utils.translation import gettext_lazy as _
-import datetime,time,json,base64,os,uuid
+import datetime,time,json,base64,os,uuid,re
 from app_doc.models import Image,ImageGroup,Attachment
 from app_doc.utils import validate_url
 from app_admin.models import SysSetting
@@ -110,14 +110,17 @@ def ice_url_img_upload(url,user):
     # print('文件路径：', path_file)
     file_url = (settings.MEDIA_URL + relative_path + file_name).replace("//","/")
     # print("文件URL：", file_url)
+    if not validate_url(url):
+        logger.error("上传了无效的URL图片：{}".format(url))
+        return {'error': _('无效的URL')}
     header = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36"
     }
-    r = requests.get(url, headers=header, stream=True)
+    r = requests.get(url, headers=header, stream=True, timeout=10)
 
     if r.status_code == 200:
         # 判断是否为允许上传的图片类型
-        remote_type = r.headers['Content-Type'].split("/")[1]
+        remote_type = (r.headers.get('Content-Type') or '').split('/')[-1].split(';')[0].strip().lower()
         if remote_type not in settings.ALLOWED_IMG:
             logger.error("上传了不允许的URL图片：{}".format(url))
             resp_data = {
@@ -154,13 +157,15 @@ def upload_img(request):
             return JsonResponse({"success": 0, "message": _("无效的URL！")})
     except:
         url_img = None
-    dir_name = request.POST.get('dirname','')
+    dir_name = normalize_upload_dir(request.POST.get('dirname', ''))
+    if dir_name is None:
+        return JsonResponse({"success": 0, "message": _("无效的目录！")})
     base_img = request.POST.get('base',None)
     group_id = request.POST.get('group_id',0)
 
     if int(group_id) not in [0,-1]:
         try:
-            group_id = ImageGroup.objects.get(id=group_id)
+            group_id = ImageGroup.objects.get(id=group_id, user=request.user)
         except:
             group_id = None
     else:
@@ -186,14 +191,33 @@ def upload_img(request):
     return JsonResponse(result)
 
 
+def normalize_upload_dir(dir_name):
+    """规范化上传子目录，拒绝路径穿越、绝对路径和非法字符；非法时返回 None"""
+    if not dir_name:
+        return ''
+    dir_name = str(dir_name).replace('\\', '/').strip().strip('/')
+    if not dir_name:
+        return ''
+    parts = dir_name.split('/')
+    for part in parts:
+        if not part or part in ['.', '..'] or not re.match(r'^[A-Za-z0-9_-]+$', part):
+            return None
+    return '/'.join(parts)
+
+
 # 目录创建
 def upload_generation_dir(dir_name=''):
     today = datetime.datetime.today()
-    dir_name = dir_name + '/%d%02d/' %(today.year,today.month)
-    # print("dir_name:",dir_name)
-    if not os.path.exists(settings.MEDIA_ROOT + dir_name):
-        # print("创建目录")
-        os.makedirs(settings.MEDIA_ROOT + dir_name)
+    normalized = normalize_upload_dir(dir_name)
+    if normalized is None:
+        normalized = ''
+    dir_name = ('/' + normalized if normalized else '') + '/%d%02d/' % (today.year, today.month)
+    media_root = os.path.realpath(settings.MEDIA_ROOT)
+    target_dir = os.path.realpath(os.path.join(media_root, dir_name.lstrip('/')))
+    if not (target_dir == media_root or target_dir.startswith(media_root + os.sep)):
+        raise ValueError('invalid upload directory')
+    if not os.path.exists(target_dir):
+        os.makedirs(target_dir)
     return dir_name
 
 
@@ -274,7 +298,8 @@ def base_img_upload(files,dir_name, user):
 
 # url图片上传
 def url_img_upload(url,dir_name,user):
-
+    if not validate_url(url):
+        return {'msg': _('无效的URL'), 'code': 1, 'data': {}}
     relative_path = upload_generation_dir(dir_name)
     file_name = str(datetime.datetime.today()).replace(':', '').replace(' ', '_').split('.')[0] + str(random.random()) + '.png'  # 日期时间
     path_file = os.path.join(relative_path, file_name)
@@ -286,10 +311,10 @@ def url_img_upload(url,dir_name,user):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36"
     }
     try:
-        r = requests.get(url, headers=header, stream=True)
+        r = requests.get(url, headers=header, stream=True, timeout=10)
         if r.status_code == 200:
             # 判断是否为允许上传的图片类型
-            remote_type = r.headers['Content-Type'].split("/")[1]
+            remote_type = (r.headers.get('Content-Type') or '').split('/')[-1].split(';')[0].strip().lower()
             if remote_type not in settings.ALLOWED_IMG:
                 logger.error("上传了不允许的URL图片：{}".format(url))
                 resp_data = {

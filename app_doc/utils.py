@@ -9,6 +9,8 @@ import time
 import os
 import re
 import io
+import ipaddress
+import socket
 import subprocess
 import shutil
 import tempfile
@@ -402,16 +404,45 @@ def check_user_project_view_role(user_id,project_id):
     return False
 
 
-# 验证URL的有效性，以及排除本地URL
+def _is_internal_ip(ip):
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (ip.is_private or ip.is_loopback or ip.is_link_local or
+            ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
+# 验证URL的有效性，以及排除本地和内网地址
 def validate_url(url):
     try:
         validate = URLValidator()
         validate(url)
         parsed_url = urlparse(url)
-        if parsed_url.hostname in ['localhost', '127.0.0.1']:
+        if parsed_url.scheme not in ['http', 'https']:
             return False
+        hostname = parsed_url.hostname
+        if not hostname or hostname.lower() in ['localhost', 'localhost.localdomain']:
+            return False
+        # 直接使用 IP 地址访问时，拒绝内网、回环、链路本地等地址
+        try:
+            ip = ipaddress.ip_address(hostname)
+            if _is_internal_ip(ip):
+                return False
+            return url
+        except ValueError:
+            pass
+        # 域名需解析并检查所有解析结果
+        try:
+            addr_infos = socket.getaddrinfo(hostname, None)
+        except socket.gaierror:
+            return False
+        if not addr_infos:
+            return False
+        for info in addr_infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if _is_internal_ip(ip):
+                return False
         return url
-    except:
+    except Exception:
         return False
 
 # Docx x-emf 图片处理

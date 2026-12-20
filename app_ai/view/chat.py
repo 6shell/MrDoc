@@ -68,10 +68,23 @@ class AIChatStreamApi(APIView):
                 # 解析请求数据
                 try:
                     request_data = json.loads(request.body)
-                    user_input = request_data.get('inputs', {}).get('query', '')
-                    project_ids = request_data.get('inputs', {}).get('project_ids', [])
+                    inputs = request_data.get('inputs') or {}
+                    if not isinstance(inputs, dict):
+                        inputs = {}
+                    user_input = inputs.get('query', '')
+                    project_ids = inputs.get('project_ids', []) or []
                     project_ids = [int(pid) for pid in project_ids if str(pid).isdigit()]
                     conversation_id = request_data.get('conversation_id', '')
+
+                    # Token 限定文集时，检索范围必须与 Token 允许的文集取交集
+                    token_project_ids = getattr(request._request, '_token_project_ids', None)
+                    if token_project_ids:
+                        if project_ids:
+                            if any(pid not in token_project_ids for pid in project_ids):
+                                yield f"data: {json.dumps({'event': 'error', 'message': str(_('Token 未被授权访问所选文集'))})}\n\n"
+                                return
+                        else:
+                            project_ids = sorted(token_project_ids)
 
                     if not user_input.strip():
                         yield f"data: {json.dumps({'event': 'error', 'message': str(_('消息内容不能为空'))})}\n\n"

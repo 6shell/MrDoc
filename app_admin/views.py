@@ -413,6 +413,7 @@ def admin_user(request):
 
 
 # 后台管理 - 用户管理 - 用户资料编辑HTML
+@superuser_only
 def admin_user_profile(request):
     return render(request, 'app_admin/admin_user_profile.html',locals())
 
