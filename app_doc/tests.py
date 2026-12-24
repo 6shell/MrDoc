@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shutil
@@ -10,7 +11,9 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from app_api.token_auth import generate_token
+from app_doc import report_html2pdf
 from app_doc.models import Project, Doc, ProjectCollaborator, DocShare, Tag, DocTag, Image, ImageGroup
+from app_doc.report_utils import ReportPDF
 from app_doc.utils import normalize_allowed_usernames, get_project_allowed_usernames, check_user_project_view_role
 
 
@@ -627,3 +630,111 @@ class ParentDocCrossProjectTest(TestCase):
         self.assertFalse(resp.json().get('status'))
         self.own_doc.refresh_from_db()
         self.assertEqual(self.own_doc.parent_doc, 0)
+
+
+class ReportPDFExportSecurityTest(TestCase):
+    """文集PDF导出回归测试：导出页禁用内嵌框架、导出浏览器禁止联网、临时文件清理"""
+
+    def setUp(self):
+        self.user = User.objects.create_user('exporter', password='pwd')
+        self.project = Project.objects.create(name='export-pro', intro='', create_user=self.user)
+
+    def test_export_template_scrubs_frames_in_inert_document(self):
+        """导出页须先在惰性文档中剔除 iframe 等内嵌框架，再把结果写入页面"""
+        pdf = ReportPDF(project_id=self.project.id, user_id=self.user.id)
+        page = pdf.editormd_html_str.format(
+            title='export-pro',
+            pre_content='&lt;iframe src="../../config/secret.ini"&gt;&lt;/iframe&gt;',
+            project_name='export-pro',
+            author='exporter',
+            create_time='2026-12-22',
+            generated_by='generated',
+            author_label='author:',
+            date_label='date:',
+        )
+        # 先在 DOMParser 惰性文档里清洗
+        self.assertIn('new DOMParser().parseFromString(exportRawHtml, "text/html")', page)
+        self.assertIn('querySelectorAll("iframe, frame, frameset, object, embed, applet")', page)
+        # 不能再把 getHtml 结果直接写入页面（原漏洞点：传 id:'content' 直接 innerHTML）
+        self.assertNotIn("id:'content'", page)
+        # 清理后接管 #content，保证代码高亮、图表等后处理仍作用在正文上
+        self.assertIn('exportContent.innerHTML = exportDoc.body.innerHTML;', page)
+        self.assertIn('marked.el = exportContent;', page)
+        self.assertTrue(page.rstrip().endswith('</html>'))
+
+    @override_settings(CHROMIUM_DRIVER_PATH=None)
+    def test_export_browser_loads_page_without_proxy(self):
+        """导出浏览器不加代理限制（外链图片可加载），且仍以 file:// 加载导出页"""
+        captured = {}
+
+        class FakeExecutor:
+            _url = 'http://fake-chromedriver'
+
+            def _request(self, method, url, body=None):
+                return {'value': {'data': base64.b64encode(b'%PDF-FAKE').decode()}}
+
+        class FakeDriver:
+            session_id = 'fake-session'
+
+            def __init__(self, options=None):
+                self.command_executor = FakeExecutor()
+                self.options = options
+                self.visited = None
+
+            def get(self, path):
+                self.visited = path
+
+            def execute_script(self, script):
+                return 0
+
+            def quit(self):
+                pass
+
+        def fake_chrome(*args, **kwargs):
+            driver = FakeDriver(kwargs.get('options'))
+            captured['driver'] = driver
+            return driver
+
+        target_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, target_dir, True)
+        target = os.path.join(target_dir, 'out.pdf')
+
+        with patch.object(report_html2pdf.webdriver, 'Chrome', side_effect=fake_chrome):
+            report_html2pdf.convert('file:///tmp/export.html', target, timeout=0)
+
+        driver = captured['driver']
+        self.assertFalse(any(a.startswith('--proxy-server') for a in driver.options.arguments))
+        self.assertEqual(driver.visited, 'file:///tmp/export.html')
+        with open(target, 'rb') as f:
+            self.assertEqual(f.read(), b'%PDF-FAKE')
+
+    def test_work_removes_temp_html_when_convert_fails(self):
+        """转换失败时临时HTML也要删除，不能在 media 目录残留"""
+        media_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media_root, True)
+
+        with override_settings(MEDIA_ROOT=media_root):
+            with patch('app_doc.report_utils.convert', side_effect=RuntimeError('boom')):
+                result = ReportPDF(project_id=self.project.id, user_id=self.user.id).work()
+
+        self.assertFalse(result)
+        report_folder = os.path.join(media_root, 'report_pdf')
+        self.assertEqual([n for n in os.listdir(report_folder) if n.endswith('.html')], [])
+
+    def test_work_keeps_pdf_and_removes_temp_html(self):
+        """转换成功时返回PDF路径，且不残留临时HTML"""
+        media_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media_root, True)
+
+        def fake_convert(source, target):
+            with open(target, 'wb') as f:
+                f.write(b'%PDF-FAKE')
+
+        with override_settings(MEDIA_ROOT=media_root):
+            with patch('app_doc.report_utils.convert', side_effect=fake_convert):
+                pdf_path = ReportPDF(project_id=self.project.id, user_id=self.user.id).work()
+
+        self.assertTrue(pdf_path and os.path.exists(pdf_path))
+        report_folder = os.path.join(media_root, 'report_pdf')
+        self.assertEqual([n for n in os.listdir(report_folder) if n.endswith('.html')], [])
+        self.assertEqual(len([n for n in os.listdir(report_folder) if n.endswith('.pdf')]), 1)

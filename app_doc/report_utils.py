@@ -731,12 +731,21 @@ class ReportPDF():
                 </div>
             <script>
                 var marked = new markedParse();
-                marked.getHtml({{
-                    id:'content',
+                // 导出页以 file:// 打开：不能把渲染结果直接写入页面。
+                // 先在惰性文档中解析（不加载任何资源），剔除 iframe 等内嵌框架后再插入，
+                // 避免相对路径 iframe 读取服务器本地文件、绝对 URL iframe 访问内网服务。
+                var exportRawHtml = marked.getHtml({{
                     value:$("#content textarea").val(),
                     cdn:"../../static/mr-marked/",
-                }})
-                marked.renderGraphic()
+                }});
+                var exportDoc = new DOMParser().parseFromString(exportRawHtml, "text/html");
+                exportDoc.body
+                    .querySelectorAll("iframe, frame, frameset, object, embed, applet")
+                    .forEach(function (el) {{ el.remove(); }});
+                var exportContent = document.getElementById("content");
+                exportContent.innerHTML = exportDoc.body.innerHTML;
+                marked.el = exportContent;
+                marked.renderGraphic();
                 document.querySelector("pre").setAttribute('style',"white-space: pre-wrap");
             </script>
             </body>
@@ -820,9 +829,12 @@ class ReportPDF():
         except:
             logger.exception(_("生成PDF出错"))
             return False
+        finally:
+            # 无论生成成功与否都清理临时HTML，避免残留在可公开访问的 media 目录
+            if os.path.exists(temp_file_path):
+                os.remove(temp_file_path)
         # 处理PDF文件
         if os.path.exists(report_file_path):
-            os.remove(temp_file_path)
             return report_file_path
         else:
             return False
