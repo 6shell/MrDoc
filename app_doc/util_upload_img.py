@@ -5,12 +5,38 @@ from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required # 登录需求装饰器
 from django.utils.translation import gettext_lazy as _
 import datetime,time,json,base64,os,uuid,re
+from urllib.parse import urljoin
 from app_doc.models import Image,ImageGroup,Attachment
 from app_doc.utils import validate_url
 from app_admin.models import SysSetting
 from loguru import logger
 import requests
 import random
+
+
+# URL图片抓取允许的最大重定向跳数
+MAX_URL_REDIRECTS = 3
+# 需要跟随处理的重定向状态码
+REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
+
+
+# 禁止自动跟随重定向的GET请求，逐跳校验目标URL，防止重定向绕过validate_url
+def _safe_get(url, headers=None, timeout=10):
+    current_url = url
+    for _ in range(MAX_URL_REDIRECTS + 1):
+        if not validate_url(current_url):
+            logger.error("URL校验未通过：{}".format(current_url))
+            return None
+        r = requests.get(current_url, headers=headers, stream=True, timeout=timeout, allow_redirects=False)
+        if r.status_code not in REDIRECT_STATUS_CODES:
+            return r
+        location = r.headers.get('Location')
+        r.close()
+        if not location:
+            return None
+        current_url = urljoin(current_url, location)
+    logger.error("URL重定向次数超出限制：{}".format(url))
+    return None
 
 
 @login_required()
@@ -116,27 +142,30 @@ def ice_url_img_upload(url,user):
     header = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36"
     }
-    r = requests.get(url, headers=header, stream=True, timeout=10)
-
-    if r.status_code == 200:
-        # 判断是否为允许上传的图片类型
-        remote_type = (r.headers.get('Content-Type') or '').split('/')[-1].split(';')[0].strip().lower()
-        if remote_type not in settings.ALLOWED_IMG:
-            logger.error("上传了不允许的URL图片：{}".format(url))
-            resp_data = {
-                'error': 0,
-                'name': {},
-                'file':{}
-            }
-            return resp_data
-        with open(path_file, 'wb') as f:
-            f.write(r.content)  # 保存文件
-        Image.objects.create(
-            user=user,
-            file_path=file_url,
-            file_name=file_name,
-            remark=_('iceurl粘贴上传'),
-        )
+    r = _safe_get(url, headers=header)
+    if r is None:
+        return {'error': _('无效的URL')}
+    if r.status_code != 200:
+        logger.error("URL图片请求失败：{} {}".format(r.status_code, url))
+        return {'error': _('无效的URL')}
+    # 判断是否为允许上传的图片类型
+    remote_type = (r.headers.get('Content-Type') or '').split('/')[-1].split(';')[0].strip().lower()
+    if remote_type not in settings.ALLOWED_IMG:
+        logger.error("上传了不允许的URL图片：{}".format(url))
+        resp_data = {
+            'error': 0,
+            'name': {},
+            'file':{}
+        }
+        return resp_data
+    with open(path_file, 'wb') as f:
+        f.write(r.content)  # 保存文件
+    Image.objects.create(
+        user=user,
+        file_path=file_url,
+        file_name=file_name,
+        remark=_('iceurl粘贴上传'),
+    )
     resp_data = {"error":0, "name": file_name,'url':file_url}        
     return resp_data
 
@@ -311,8 +340,8 @@ def url_img_upload(url,dir_name,user):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36"
     }
     try:
-        r = requests.get(url, headers=header, stream=True, timeout=10)
-        if r.status_code == 200:
+        r = _safe_get(url, headers=header)
+        if r is not None and r.status_code == 200:
             # 判断是否为允许上传的图片类型
             remote_type = (r.headers.get('Content-Type') or '').split('/')[-1].split(';')[0].strip().lower()
             if remote_type not in settings.ALLOWED_IMG:

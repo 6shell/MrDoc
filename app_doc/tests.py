@@ -15,6 +15,19 @@ from app_doc import report_html2pdf
 from app_doc.models import Project, Doc, ProjectCollaborator, DocShare, Tag, DocTag, Image, ImageGroup
 from app_doc.report_utils import ReportPDF
 from app_doc.utils import normalize_allowed_usernames, get_project_allowed_usernames, check_user_project_view_role
+from app_doc.util_upload_img import MAX_URL_REDIRECTS, url_img_upload
+
+
+class _FakeResponse:
+    """requests.get 的假响应，用于模拟重定向与图片响应"""
+
+    def __init__(self, status_code=200, headers=None, content=b''):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = content
+
+    def close(self):
+        pass
 
 
 class DocSortAuthTest(TestCase):
@@ -562,6 +575,60 @@ class UploadSecurityTest(TestCase):
             })
             mocked_get.assert_not_called()
         self.assertIn('无效', json.dumps(resp.json(), ensure_ascii=False))
+
+    def test_url_upload_does_not_follow_redirect_to_internal_address(self):
+        self.client.force_login(self.uploader)
+        redirect_resp = _FakeResponse(302, {'Location': 'http://169.254.169.254/latest/meta-data/'})
+        with patch('app_doc.util_upload_img.requests.get', return_value=redirect_resp) as mocked_get:
+            resp = self.client.post('/upload_ice_img/', {
+                'iceEditor-img': 'http://1.1.1.1/x.png',
+                'upload_type': '',
+                'dirname': 'image',
+            })
+            # 只请求了攻击者控制的公网地址，内网目标没有被请求
+            self.assertEqual(mocked_get.call_count, 1)
+            self.assertEqual(mocked_get.call_args[0][0], 'http://1.1.1.1/x.png')
+            self.assertFalse(mocked_get.call_args[1].get('allow_redirects', True))
+        self.assertIn('无效', json.dumps(resp.json(), ensure_ascii=False))
+        self.assertEqual(Image.objects.count(), 0)
+
+    def test_url_upload_follows_public_redirect_after_revalidation(self):
+        self.client.force_login(self.uploader)
+        redirect_resp = _FakeResponse(302, {'Location': '/y.png'})
+        image_resp = _FakeResponse(200, {'Content-Type': 'image/png'}, b'pngdata')
+        with patch('app_doc.util_upload_img.requests.get',
+                   side_effect=[redirect_resp, image_resp]) as mocked_get:
+            resp = self.client.post('/upload_ice_img/', {
+                'iceEditor-img': 'http://1.1.1.1/x.png',
+                'upload_type': '',
+                'dirname': 'image',
+            })
+            self.assertEqual(mocked_get.call_count, 2)
+            # 相对地址重定向被解析为绝对地址后再请求
+            self.assertEqual(mocked_get.call_args_list[1][0][0], 'http://1.1.1.1/y.png')
+        self.assertEqual(resp.json().get('error'), 0)
+        self.assertEqual(Image.objects.count(), 1)
+
+    def test_url_upload_rejects_redirect_loop(self):
+        self.client.force_login(self.uploader)
+        redirect_resp = _FakeResponse(302, {'Location': 'http://1.1.1.1/loop.png'})
+        with patch('app_doc.util_upload_img.requests.get', return_value=redirect_resp) as mocked_get:
+            resp = self.client.post('/upload_ice_img/', {
+                'iceEditor-img': 'http://1.1.1.1/x.png',
+                'upload_type': '',
+                'dirname': 'image',
+            })
+            self.assertEqual(mocked_get.call_count, MAX_URL_REDIRECTS + 1)
+        self.assertIn('无效', json.dumps(resp.json(), ensure_ascii=False))
+
+    def test_url_upload_redirect_to_internal_address_rejected_via_url_img_upload(self):
+        with patch('app_doc.util_upload_img.requests.get',
+                   return_value=_FakeResponse(302, {'Location': 'http://127.0.0.1:6379/'})) as mocked_get:
+            result = url_img_upload('http://1.1.1.1/x.png', '', self.uploader)
+            self.assertEqual(mocked_get.call_count, 1)
+            self.assertFalse(mocked_get.call_args[1].get('allow_redirects', True))
+        self.assertEqual(result.get('code'), 1)
+        self.assertEqual(Image.objects.count(), 0)
 
 
 class ParentDocCrossProjectTest(TestCase):
